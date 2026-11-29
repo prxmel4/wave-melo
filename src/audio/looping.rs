@@ -74,6 +74,31 @@ pub fn build_queue_cycle(
     cycle
 }
 
+/// Number of track-repeat copies kept buffered at the front of the queue.
+///
+/// Two copies absorb the window between a track ending and this bot observing
+/// the event, so repeat mode never falls through to the next real queue entry.
+pub const TRACK_LOOP_BUFFER: usize = 2;
+
+/// Count the track-repeat copies at the front of a queue snapshot.
+pub fn leading_loop_copies(queued: &VecDeque<TrackInQueue>) -> usize {
+    queued
+        .iter()
+        .take_while(|item| has_loop_marker(item.track.user_data.as_ref()))
+        .count()
+}
+
+/// Copies that must be pushed to the front to keep track-repeat buffered.
+///
+/// The deficit is derived from the queue Lavalink has already advanced, which
+/// makes replenishment idempotent: a duplicate `TrackEnd` for the same track
+/// observes a full buffer and queues nothing, so the queue cannot gain an extra
+/// copy per event. This replaces counting markers on the event's own track,
+/// which raced with Lavalink's own `pop_front`.
+pub fn track_loop_deficit(queued: &VecDeque<TrackInQueue>, buffer: usize) -> usize {
+    buffer.saturating_sub(leading_loop_copies(queued))
+}
+
 /// Remove both kinds of internal loop markers from a queue snapshot.
 pub fn strip_loop_markers(queue: &mut VecDeque<TrackInQueue>) -> usize {
     let before = queue.len();
@@ -87,8 +112,9 @@ pub fn strip_loop_markers(queue: &mut VecDeque<TrackInQueue>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_queue_cycle, has_loop_marker, has_queue_cycle_marker, loop_copy, strip_loop_markers,
-        tag_loop_copy, LOOP_MARKER, QUEUE_CYCLE_MARKER,
+        build_queue_cycle, has_loop_marker, has_queue_cycle_marker, leading_loop_copies, loop_copy,
+        strip_loop_markers, tag_loop_copy, track_loop_deficit, LOOP_MARKER, QUEUE_CYCLE_MARKER,
+        TRACK_LOOP_BUFFER,
     };
     use lavalink_rs::model::track::TrackData;
     use lavalink_rs::player_context::TrackInQueue;
@@ -156,5 +182,63 @@ mod tests {
 
         assert_eq!(strip_loop_markers(&mut queue), 2);
         assert_eq!(queue.len(), 1);
+    }
+
+    fn looped(n: usize) -> VecDeque<TrackInQueue> {
+        (0..n).map(|_| loop_copy(&sample_track("copy"))).collect()
+    }
+
+    #[test]
+    fn leading_loop_copies_counts_only_the_front_run() {
+        let mut queue = looped(2);
+        queue.push_back(sample_track("real").into());
+        queue.push_back(loop_copy(&sample_track("later")));
+
+        // The trailing copy must not count: only the front run is buffered
+        // playback capacity for the current track.
+        assert_eq!(leading_loop_copies(&queue), 2);
+        assert_eq!(leading_loop_copies(&VecDeque::new()), 0);
+        assert_eq!(
+            leading_loop_copies(&VecDeque::from(vec![sample_track("real").into()])),
+            0
+        );
+    }
+
+    #[test]
+    fn track_loop_deficit_refills_to_the_buffer() {
+        assert_eq!(track_loop_deficit(&looped(0), TRACK_LOOP_BUFFER), 2);
+        assert_eq!(track_loop_deficit(&looped(1), TRACK_LOOP_BUFFER), 1);
+        assert_eq!(track_loop_deficit(&looped(2), TRACK_LOOP_BUFFER), 0);
+        // A surplus is never negative, and never requests removals.
+        assert_eq!(track_loop_deficit(&looped(5), TRACK_LOOP_BUFFER), 0);
+    }
+
+    #[test]
+    fn track_loop_replenishment_is_idempotent() {
+        // Sequential TrackEnd handling: each replenishment must converge on the
+        // buffer instead of growing the queue. This is the regression guard for
+        // the double-advance bug, where a duplicate event added a second copy.
+        let mut queue = looped(TRACK_LOOP_BUFFER);
+        for _ in 0..5 {
+            let deficit = track_loop_deficit(&queue, TRACK_LOOP_BUFFER);
+            for _ in 0..deficit {
+                queue.push_front(loop_copy(&sample_track("copy")));
+            }
+            assert_eq!(leading_loop_copies(&queue), TRACK_LOOP_BUFFER);
+        }
+    }
+
+    #[test]
+    fn track_loop_deficit_ignores_real_tracks_at_the_front() {
+        // If a real track reached the front (loop just enabled, or queue edited),
+        // replenishing must not push copies ahead of it.
+        let queue = VecDeque::from(vec![
+            sample_track("real-next").into(),
+            loop_copy(&sample_track("copy")),
+        ]);
+        assert_eq!(
+            track_loop_deficit(&queue, TRACK_LOOP_BUFFER),
+            TRACK_LOOP_BUFFER
+        );
     }
 }

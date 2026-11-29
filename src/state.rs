@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::Instant;
 
 use lavalink_rs::player_context::TrackInQueue;
 use lavalink_rs::prelude::LavalinkClient;
@@ -170,10 +169,6 @@ pub struct GuildState {
     pub idle_generation: u64,
     /// Invalidates interactive controls after a playback transition.
     pub control_generation: u64,
-    /// Set by manual transitions so event handlers do not treat them as natural ends.
-    pub manual_transition: bool,
-    /// Deduplicates a repeated TrackStart for the same injected loop copy.
-    pub last_loop_start: Option<(String, LoopMode, Instant)>,
 }
 
 impl Default for GuildState {
@@ -188,8 +183,6 @@ impl Default for GuildState {
             recent_identifiers: VecDeque::new(),
             idle_generation: 0,
             control_generation: 0,
-            manual_transition: false,
-            last_loop_start: None,
         }
     }
 }
@@ -217,11 +210,6 @@ impl GuildState {
         }
     }
 
-    /// Mark the most recent transition as manual.
-    pub fn mark_manual(&mut self) {
-        self.manual_transition = true;
-    }
-
     /// Read the generation embedded in interactive controls.
     pub fn control_generation(&self) -> u64 {
         self.control_generation
@@ -230,11 +218,6 @@ impl GuildState {
     /// Invalidate every previously issued interactive control.
     pub fn bump_control_generation(&mut self) {
         self.control_generation = self.control_generation.wrapping_add(1);
-    }
-
-    /// Consume the manual-transition flag.
-    pub fn take_manual(&mut self) -> bool {
-        std::mem::take(&mut self.manual_transition)
     }
 }
 

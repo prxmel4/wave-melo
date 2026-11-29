@@ -3,7 +3,7 @@ use std::time::Instant;
 use poise::CreateReply;
 use serenity::model::id::GuildId;
 
-use crate::audio::looping::{build_queue_cycle, loop_copy, strip_loop_markers};
+use crate::audio::looping::{build_queue_cycle, loop_copy, strip_loop_markers, TRACK_LOOP_BUFFER};
 use crate::error::BotError;
 use crate::playback::ops::{require_same_voice, set_paused, set_volume};
 use crate::state::{BotData, LoopMode};
@@ -292,14 +292,13 @@ pub async fn loop_mode(
         LoopMode::Off => session.loop_control.clear_snapshot(),
         LoopMode::Track => {
             let track = current.as_ref().ok_or(BotError::NoActivePlayer)?;
-            // Two buffered copies cover the short window between Lavalink's
+            // Buffer enough copies to cover the window between Lavalink's
             // automatic advance and this handler's replenishment.
-            queue_ref
-                .push_to_front(loop_copy(track))
-                .map_err(|error| BotError::Lavalink(error.to_string()))?;
-            queue_ref
-                .push_to_front(loop_copy(track))
-                .map_err(|error| BotError::Lavalink(error.to_string()))?;
+            for _ in 0..TRACK_LOOP_BUFFER {
+                queue_ref
+                    .push_to_front(loop_copy(track))
+                    .map_err(|error| BotError::Lavalink(error.to_string()))?;
+            }
         }
         LoopMode::Queue => {
             let cycle = build_queue_cycle(current.as_ref(), &queued);
@@ -314,7 +313,6 @@ pub async fn loop_mode(
     }
 
     let mut details = session.details.lock().await;
-    details.mark_manual();
     details.bump_control_generation();
     drop(details);
     drop(_guard);

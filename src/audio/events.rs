@@ -4,7 +4,9 @@ use lavalink_rs::model::events::{
 use lavalink_rs::prelude::LavalinkClient;
 use serenity::client::FullEvent;
 
-use crate::audio::looping::{has_loop_marker, has_queue_cycle_marker, loop_copy};
+use crate::audio::looping::{
+    has_queue_cycle_marker, loop_copy, track_loop_deficit, TRACK_LOOP_BUFFER,
+};
 use crate::state::{BotData, GuildStateRegistry, LoopMode};
 
 /// Owned, `'static` future returned by every Lavalink event handler.
@@ -58,9 +60,14 @@ pub fn on_track_start(
     })
 }
 
-/// A track ended. lavalink-rs advances its own queue via `player.finish()`
-/// before dispatching this event, so loop copies are injected synchronously
-/// here: they are queued before the player's `StartTrack` message is handled.
+/// A track ended.
+///
+/// Lavalink's own queue owner reacts to this event by popping the next entry,
+/// so this handler must never start a track itself. Repeat replenishment is
+/// therefore expressed as "top the queue back up" rather than "queue this
+/// track again": the deficit is derived from the queue Lavalink has already
+/// advanced, which makes a duplicate or reordered `TrackEnd` harmless instead
+/// of an extra queued copy.
 pub fn on_track_end(
     client: LavalinkClient,
     _session_id: String,
@@ -93,12 +100,27 @@ pub fn on_track_end(
                 match session.loop_control.mode() {
                     LoopMode::Off => {}
                     LoopMode::Track => {
-                        // Only replenish injected copies; the first natural end is
-                        // covered by the two copies queued when track loop was enabled.
-                        if has_loop_marker(data) {
-                            if let Err(error) = queue.push_to_front(loop_copy(&track)) {
-                                tracing::warn!(guild_id = %guild_id, error = %error, "failed to replenish track loop");
+                        // Lavalink has already popped the finished copy, so the
+                        // front of the queue now shows how many copies remain.
+                        match queue.get_queue().await {
+                            Ok(queued) => {
+                                let deficit = track_loop_deficit(&queued, TRACK_LOOP_BUFFER);
+                                for _ in 0..deficit {
+                                    if let Err(error) = queue.push_to_front(loop_copy(&track)) {
+                                        tracing::warn!(
+                                            guild_id = %guild_id,
+                                            error = %error,
+                                            "failed to replenish track loop"
+                                        );
+                                        break;
+                                    }
+                                }
                             }
+                            Err(error) => tracing::warn!(
+                                guild_id = %guild_id,
+                                error = %error,
+                                "failed to read queue while replenishing track loop"
+                            ),
                         }
                     }
                     LoopMode::Queue => {
@@ -127,6 +149,11 @@ pub fn on_track_end(
 }
 
 /// A track threw an exception on the Lavalink node.
+///
+/// Lavalink reports the exception and then decides the track's fate itself: an
+/// exception that ends the track is followed by `TrackEndEvent`, and the queue
+/// owner advances at that point. This handler therefore only records the
+/// failure. Skipping here would race the queue owner and could advance twice.
 pub fn on_track_exception(
     _client: LavalinkClient,
     _session_id: String,
@@ -135,11 +162,19 @@ pub fn on_track_exception(
     let guild_id = event.guild_id.0;
     let message = event.exception.message.clone();
     let severity = event.exception.severity.clone();
+    let cause = event.exception.cause.clone();
+    let identifier = event.track.info.identifier.clone();
+    let title = event.track.info.title.clone();
     Box::pin(async move {
         tracing::warn!(
             event = "track_exception",
             guild_id = %guild_id,
+            identifier = %identifier,
+            title = %title,
             severity = %severity,
+            // `cause` distinguishes a decode failure from a load/auth failure,
+            // which is the difference between a stream defect and a dead track.
+            cause = %cause,
             message = %message,
             "track exception"
         );
@@ -147,6 +182,13 @@ pub fn on_track_exception(
 }
 
 /// A track got stuck (buffer underrun exceeded threshold).
+///
+/// Lavaplayer's stuck detector is advisory: it reports the stall and keeps the
+/// track loaded so it can resume once audio frames arrive again. Production
+/// logs show exactly that recovery (a stuck event followed minutes later by a
+/// normal `TrackEnd` with reason `Finished`), which is why this handler must not
+/// call `skip()` — doing so would cut a track the node was about to resume and
+/// hand the queue a second advance.
 pub fn on_track_stuck(
     _client: LavalinkClient,
     _session_id: String,
@@ -154,12 +196,16 @@ pub fn on_track_stuck(
 ) -> HandlerFuture {
     let guild_id = event.guild_id.0;
     let threshold = event.threshold_ms;
+    let identifier = event.track.info.identifier.clone();
+    let title = event.track.info.title.clone();
     Box::pin(async move {
         tracing::warn!(
             event = "track_stuck",
             guild_id = %guild_id,
+            identifier = %identifier,
+            title = %title,
             threshold_ms = threshold,
-            "track stuck"
+            "track stuck; awaiting node-side recovery"
         );
     })
 }
