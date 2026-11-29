@@ -164,6 +164,13 @@ docker compose up -d
 > settings. Otherwise authenticate first (`docker login ghcr.io`) with a token
 > that has `read:packages`.
 
+The workflow attaches assets to the existing release for the tag, replacing
+same-named files but never rewriting the release notes. Re-running it is safe:
+use **Actions → Release → Run workflow** and pass the tag to rebuild a release
+that already exists (the tag must be pushed first). Tags containing a
+pre-release suffix such as `v0.15.0-beta.1` are published as GitHub
+pre-releases and do not move the `latest` container tag.
+
 ### Binaries
 
 Download the archive for your platform from the
