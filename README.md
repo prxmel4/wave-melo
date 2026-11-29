@@ -203,6 +203,11 @@ service — no credentials or API keys are required.
 
 - With no argument, the command uses the currently playing track's title and
   artist; otherwise pass a query, and `Artist - Title` is split automatically.
+- YouTube metadata is cleaned before lookup: `VEVO` and ` - Topic` channel
+  suffixes are dropped, and upload decorations such as `(Visualizer)`,
+  `(Official Video)`, `(Official Audio)`, and `[Lyrics]` are removed from
+  titles. When the exact lookup misses, `/lyrics` retries LRCLIB's search
+  endpoint with the cleaned title alone.
 - Plain lyrics are preferred; synced lyrics are used as a fallback with
   `[MM:SS.xx]` timestamps stripped, so the original language is preserved.
 - Long lyrics are split into up to ten embeds, each inside Discord's

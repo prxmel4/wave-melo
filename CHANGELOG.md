@@ -7,6 +7,22 @@ in `Cargo.toml`.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-11-29
+
+### Fixed
+
+- `/lyrics` now resolves YouTube-sourced tracks that previously reported "No
+  lyrics found". Video titles and channel names are cleaned before lookup:
+  `VEVO` and ` - Topic` channel suffixes are stripped, and upload decorations
+  such as `(Visualizer)`, `(Official Video)`, `(Official Audio)`, and
+  `[Lyrics]` are removed from titles.
+- When the exact `track_name`/`artist_name` lookup returns `404`, `/lyrics`
+  falls back to LRCLIB's `/api/search?q=<cleaned title>` endpoint, so
+  `Artist - Title` YouTube uploads still match canonical records.
+- The artist is recovered from the title prefix for squashed channel names
+  such as `SteveLacyVEVO`, while meaningful parentheses (`(Live)`,
+  `(feat. …)`) and hyphenated titles are left intact.
+
 ## [0.14.0] - 2026-11-29
 
 ### Added
