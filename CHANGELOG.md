@@ -7,6 +7,51 @@ in `Cargo.toml`.
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-11-29
+
+### Added
+
+- A zero-OAuth Proof-of-Origin token sidecar. `yt-potoken` mints
+  `{poToken, visitorData}` pairs with BotGuard on the stack's own egress IP —
+  no Google account, no OAuth client, no manually pasted credential — and
+  publishes no host port, so the unauthenticated endpoint stays reachable only
+  from the internal bridge network.
+- `pot-init` renders `plugins.youtube.pot` from a fresh pair into the shared
+  `lavalink-config` volume before the node starts. It exits 0 whether or not
+  minting worked, so a provider outage degrades to "no token" rather than
+  blocking startup.
+- `pot-refresh` re-mints every 30 minutes and hot-swaps the pair through the
+  plugin's documented `POST /youtube` route, because `youtube-source` 1.18.2
+  reads `pot` only at boot and would otherwise pin a token that quietly expires.
+
+### Changed
+
+- `lavalink/application.yml` is now rendered through the `lavalink-config`
+  volume and copied into place before `exec`ing the image's own `java -jar`.
+  A named volume can only mount at a directory, and mounting one over
+  `/opt/Lavalink` would shadow the node's 100 MB jar.
+- The documented client order stays `MWEB`, `WEB`, `TVHTML5_SIMPLY`, `MUSIC`.
+  The sidecar adds `pot` without touching it; see the release notes for the
+  measurements behind that decision.
+
+### Notes
+
+- Measured honestly, and this is the headline: **the PO Token does not unlock
+  Opus on this IP.** It is genuinely applied — the node logs
+  `Applying poToken and visitorData to WEB & WEBEMBEDDED client` and playback
+  URLs carry `pot=` — but `youtube-source` only passes it to `WEB` and
+  `WEBEMBEDDED`, and YouTube serves both SABR-only from here. A same-node A/B
+  with 10 paced tracks each returned **1/10 resolved with `pot` and 1/10
+  without**, muxed `itag=18` in both cases. Audio therefore remains muxed
+  `itag=18` via `MWEB`, unchanged from 0.14.3. The sidecar is kept because it
+  costs ~145 MiB and removes the "Sign in to confirm you're not a bot" failure
+  class as soon as YouTube offers real formats to `WEB` again — not because it
+  improved anything today.
+- `TVHTML5_SIMPLY` is the only client that ever returned Opus here (`itag=251`,
+  `audio/webm`), and only for 1 of 20 tracks before bot-checking blocked the
+  rest. Leading with it took median stream-open latency from 891 ms to 1477 ms
+  with a 12.2 s outlier, so it stays a fallback.
+
 ## [0.14.3] - 2026-11-29
 
 ### Fixed

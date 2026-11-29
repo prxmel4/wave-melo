@@ -21,6 +21,104 @@ services:
     networks:
       - wavemelo
 
+  # Proof-of-Origin token provider. Maintained by a yt-dlp maintainer
+  # (Brainicism/bgutil-ytdlp-pot-provider) and pinned by digest below, unlike
+  # the archived iv-org/youtube-trusted-session-generator the plugin docs
+  # still reference.
+  #
+  # It mints a credential-free {poToken, visitorData} pair with BotGuard on
+  # this stack's own egress IP: no Google account, no OAuth, no manual paste.
+  # Measured footprint: ~100 MiB idle, ~134 MiB peak during a cold mint.
+  #
+  # The server is unauthenticated by design, so it publishes NO host port and
+  # exists only on the internal bridge network.
+  yt-potoken:
+    # Pin by digest so a retagged upstream release cannot change what runs.
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2@sha256:d7d34108b76e52c7d3b575fe9e797e4bf41c1b2a08f80c5292eff6f851ce8472
+    container_name: wavemelo-yt-potoken
+    restart: unless-stopped
+    # The image's entrypoint is a bare node process; init reaps its children.
+    init: true
+    # Loopback-only inside the container network. The token init script talks
+    # to it over the bridge, so no bind-address override is needed.
+    networks:
+      - wavemelo
+    healthcheck:
+      # /ping is the provider's documented health route and needs no token.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4416/ping').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  # One-shot: renders lavalink/application.yml into a shared volume, adding
+  # `plugins.youtube.pot` from a freshly minted pair. Client order is NOT
+  # touched -- it is tuned in the shipped config from measurements on this IP
+  # (see docs/releases/v0.14.4.md). If minting fails it copies the shipped
+  # config unchanged and still exits 0, so Lavalink always boots.
+  #
+  # Reuses the provider image because it already ships Node >= 22 plus a
+  # built-in fetch -- no extra image, no shell/curl/jq dependency.
+  pot-init:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2@sha256:d7d34108b76e52c7d3b575fe9e797e4bf41c1b2a08f80c5292eff6f851ce8472
+    container_name: wavemelo-pot-init
+    restart: "no"
+    # The image's default user is uid 1000, but a fresh named volume is
+    # created root-owned, so the render would fail with EACCES. Root is
+    # acceptable here: this container is a one-shot file writer with no
+    # network listeners and no untrusted input.
+    user: "0:0"
+    # Belt and braces: without an explicit command Docker would append the
+    # image's own CMD to the entrypoint above and start a second server.
+    command: []
+    entrypoint: ["node", "/opt/pot/pot-token-init.mjs", "--write-config"]
+    depends_on:
+      yt-potoken:
+        # Wait for the provider, not just for the container to exist: a cold
+        # mint needs a working BotGuard challenge fetch.
+        condition: service_healthy
+    environment:
+      POT_URL: http://yt-potoken:4416
+      SEED_CONFIG: /seed/application.yml
+      # A named volume can only be mounted at a directory, so the file lands
+      # under /out and Lavalink copies it into place from there.
+      OUT_CONFIG: /out/application.yml
+    volumes:
+      # The shipped config is mounted read-only; the rendered copy lands in
+      # the named volume Lavalink mounts instead.
+      - ./lavalink/application.yml:/seed/application.yml:ro
+      - ./scripts/pot-token-init.mjs:/opt/pot/pot-token-init.mjs:ro
+      - lavalink-config:/out
+    networks:
+      - wavemelo
+
+  # Keeps the running node's token fresh. youtube-source 1.18.2 reads `pot`
+  # only at startup, so a config-only token would expire silently; this
+  # re-mints and hot-swaps through the plugin's documented `POST /youtube`
+  # route. Failure here only means "token goes stale", never "node stops".
+  pot-refresh:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2@sha256:d7d34108b76e52c7d3b575fe9e797e4bf41c1b2a08f80c5292eff6f851ce8472
+    container_name: wavemelo-pot-refresh
+    restart: unless-stopped
+    init: true
+    command: []
+    entrypoint: ["node", "/opt/pot/pot-token-init.mjs", "--watch"]
+    depends_on:
+      yt-potoken:
+        condition: service_healthy
+      lavalink:
+        condition: service_healthy
+    environment:
+      POT_URL: http://yt-potoken:4416
+      LAVALINK_URL: http://lavalink:2333
+      LAVALINK_PASSWORD: ${LAVALINK_PASSWORD:?set LAVALINK_PASSWORD in .env}
+      # Re-mint well inside the provider's default 6 h token lifetime.
+      POT_REFRESH_INTERVAL: ${POT_REFRESH_INTERVAL:-1800}
+    volumes:
+      - ./scripts/pot-token-init.mjs:/opt/pot/pot-token-init.mjs:ro
+    networks:
+      - wavemelo
+
   lavalink:
     image: ghcr.io/lavalink-devs/lavalink:4.2.2
     container_name: wavemelo-lavalink
@@ -28,14 +126,32 @@ services:
     depends_on:
       yt-cipher:
         condition: service_started
+      yt-potoken:
+        condition: service_healthy
+      pot-init:
+        # Waits for the one-shot to finish, which it always does (exit 0),
+        # so a failed token never blocks startup.
+        condition: service_completed_successfully
     environment:
       # Documented Lavalink env override; takes precedence over application.yml.
       LAVALINK_SERVER_PASSWORD: ${LAVALINK_PASSWORD:?set LAVALINK_PASSWORD in .env}
       # The image entrypoint is `java -jar`, which never reads JAVA_OPTS.
       # JAVA_TOOL_OPTIONS is picked up by the JVM itself.
       JAVA_TOOL_OPTIONS: "-Xmx1G"
+    # A named volume can only mount at a directory, and mounting it over
+    # /opt/Lavalink would shadow the 100 MB jar from the image. Mount the
+    # rendered config at config/ and copy it into place before exec'ing the
+    # image's own command, unchanged.
+    entrypoint:
+      - /usr/bin/sh
+      - -c
+      - >
+        cp /opt/Lavalink/config/application.yml /opt/Lavalink/application.yml
+        && exec java -jar Lavalink.jar
     volumes:
-      - ./lavalink/application.yml:/opt/Lavalink/application.yml:ro
+      # The rendered copy, not the shipped file: pot-init owns this volume and
+      # Lavalink may start before a restart re-renders it.
+      - lavalink-config:/opt/Lavalink/config:ro
       # No named volumes for plugins/logs: the image runs as uid 322 and a
       # fresh named volume would be root-owned, breaking plugin downloads.
       # Plugins re-download into the container layer on re-creation.
@@ -78,3 +194,7 @@ services:
 networks:
   wavemelo:
     driver: bridge
+
+volumes:
+  # Rendered Lavalink config shared by pot-init (writer) and lavalink (reader).
+  lavalink-config:

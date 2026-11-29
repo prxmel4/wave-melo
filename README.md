@@ -6,7 +6,8 @@ bot itself only speaks the Lavalink and Discord gateway protocols — no local
 yt-dlp, no Opus decoding, and no separate audio process inside the bot.
 
 YouTube playback works **without a Google OAuth login**: a self-hosted
-`yt-cipher` sidecar handles signature/n-parameter deciphering for the plugin.
+`yt-cipher` sidecar handles signature/n-parameter deciphering for the plugin,
+and a `yt-potoken` sidecar mints credential-free Proof-of-Origin tokens.
 
 ## Features
 
@@ -23,7 +24,7 @@ YouTube playback works **without a Google OAuth login**: a self-hosted
 - JSON structured logs through `RUST_LOG`
 - Graceful shutdown on SIGINT/SIGTERM
 - Docker Compose deployment with a health-checked Lavalink node
-- Zero-OAuth YouTube playback via a private `yt-cipher` sidecar
+- Zero-OAuth YouTube playback via private `yt-cipher` and `yt-potoken` sidecars
 
 ## Architecture
 
@@ -34,8 +35,10 @@ Discord Gateway ──► serenity (poise)
    ▼                      ▼
 lavalink-rs ──► Lavalink v4 node ──► Discord voice servers
                      │        │
-                     │        └── yt-cipher (internal sidecar: deciphers
-                     │            YouTube signature / n-parameter)
+                     │        ├── yt-cipher (internal sidecar: deciphers
+                     │        │            YouTube signature / n-parameter)
+                     │        └── yt-potoken (internal sidecar: mints
+                     │                     Proof-of-Origin tokens)
                      ├── youtube-plugin (YouTube / YouTube Music)
                      └── LavaSrc (Spotify, Apple Music, Deezer… off by default)
 ```
@@ -61,17 +64,46 @@ wavemelo avoids account login entirely:
    streams here — `MWEB`, `WEB`, `TVHTML5_SIMPLY` — with `MUSIC` retained for
    search and playlists but pinned to `playback: false`. Clients that require a
    credential or resolve nothing are not listed. See
-   [`docs/releases/v0.14.3.md`](docs/releases/v0.14.3.md) for the measurements
+   [`docs/releases/v0.14.4.md`](docs/releases/v0.14.4.md) for the measurements
    and the reasoning behind the order.
 2. A private `yt-cipher` service runs on the internal Docker network. Lavalink
    calls it through the documented `plugins.youtube.remoteCipher` config, so
    deciphering happens locally — no Google account, no public API.
+3. A private `yt-potoken` sidecar mints Proof-of-Origin tokens with BotGuard on
+   the stack's own egress IP. It needs no Google account, no OAuth client and no
+   manually pasted credential, which is what the archived
+   `iv-org/youtube-trusted-session-generator` the plugin docs still reference
+   would have required. `pot-init` renders `plugins.youtube.pot` from a fresh
+   pair before the node starts, and `pot-refresh` re-mints every 30 minutes and
+   hot-swaps the pair through the plugin's documented `POST /youtube` route,
+   because `youtube-source` 1.18.2 reads `pot` only at boot.
 
-The older PoToken generator suggested in plugin docs
-(`iv-org/youtube-trusted-session-generator`) is **archived/deprecated** and has
-no maintained image; wavemelo does not depend on it. `poToken` itself is also
-not usable here: it applies only to `WEB`/`WEBEMBEDDED` and requires a
-manually generated credential, which is exactly what this setup avoids.
+### What the PO Token does and does not change here
+
+The token is real and reaches YouTube: the node logs `Applying poToken and
+visitorData to WEB & WEBEMBEDDED client` and the playback URLs carry `pot=`.
+It takes effect, however, only on those two clients — `youtube-source` applies
+it to exactly `WEB` and `WEBEMBEDDED` — and on this IP it does **not** unlock
+Opus. A same-node A/B with everything else held fixed:
+
+| `WEB` client, 10 paced tracks | with `pot` | without `pot` |
+| --- | --- | --- |
+| Streams resolved | 1/10 | 1/10 |
+| Formats offered | SABR only | SABR only |
+
+`WEB`'s one playable stream is muxed `itag=18` either way, so the token buys no
+format and no capacity here; YouTube serves the `web` client SABR-only from this
+egress IP. The sidecar is kept because it costs little and removes the
+"Sign in to confirm you're not a bot" class of failure the moment YouTube
+starts offering real formats to `WEB` again — not because it improved anything
+today. Audio therefore remains muxed `itag=18` via `MWEB`, as in 0.14.3.
+
+The audio-codec consequence is deliberate: `TVHTML5_SIMPLY` is the only client
+that ever returned Opus (`itag=251`, `audio/webm`) here, and it managed that for
+1 of 20 tracks before "Sign in to confirm you're not a bot" blocked the rest.
+Leading with it raised median stream-open latency from 891 ms to 1477 ms
+(one sample took 12.2 s) for one Opus track in twenty, so it stays a fallback
+rather than the head of the list.
 
 ## Prerequisites
 
@@ -97,6 +129,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `LAVALINK_PORT` | no | Node port (default `2333`) |
 | `LAVALINK_PASSWORD` | no | Node password (default `youshallnotpass`) |
 | `LAVALINK_SECURE` | no | `true` for TLS/WSS connections (default `false`) |
+| `POT_REFRESH_INTERVAL` | no | Seconds between PO Token re-mints in compose (default `1800`) |
 | `RUST_LOG` | no | Log filter (default `info,wavemelo=debug`) |
 
 Secrets are read at runtime only: `.env` is git-ignored, `AppConfig` redacts
@@ -113,16 +146,46 @@ docker compose up --build -d
 docker compose logs -f bot
 ```
 
-Compose runs three services on an internal network:
+Compose runs six services on an internal network:
 
 - `yt-cipher` — built from pinned upstream commit `91d55a2`, listens on 8001
   **inside the network only** (no host port), no API token needed.
+- `yt-potoken` — pinned by image digest, mints `poToken`/`visitorData` pairs on
+  the stack's egress IP. **No host port**: the endpoint is unauthenticated by
+  design, so it stays reachable only from the bridge network.
+- `pot-init` — one-shot renderer. Mints a pair, adds `plugins.youtube.pot` to a
+  copy of `lavalink/application.yml`, and exits 0 either way, so a failed mint
+  degrades to "no token" instead of blocking startup.
+- `pot-refresh` — re-mints every 30 minutes and hot-swaps the pair via the
+  plugin's `POST /youtube` route, since the plugin reads `pot` only at boot.
 - `lavalink` — the audio node, health-checked via a TCP probe on port 2333,
-  depending on `yt-cipher`; uses `LAVALINK_SERVER_PASSWORD` env override.
+  depending on `yt-cipher`, `yt-potoken` and the completed `pot-init`; uses
+  `LAVALINK_SERVER_PASSWORD` env override.
 - `bot` — this application, starting only after Lavalink is healthy.
 
 The node's port is published on host loopback only (`127.0.0.1:2333`) so a
 local `cargo run` can reach it; it is never exposed to the LAN.
+
+Rendered config is shared through the `lavalink-config` volume: `pot-init`
+writes it and Lavalink copies it into place before `exec`ing the image's own
+`java -jar`. A named volume can only mount at a directory, and mounting one
+over `/opt/Lavalink` would shadow the node's 100 MB jar.
+
+Memory footprint, measured over a 37-minute steady state on a 2 GiB host:
+
+| Service | Resident memory |
+| --- | --- |
+| `bot` | ~4 MiB |
+| `lavalink` | ~300 MiB |
+| `yt-cipher` | ~230 MiB |
+| `yt-potoken` | ~110 MiB (≈134 MiB peak during a cold mint) |
+| `pot-refresh` | ~33 MiB |
+| `pot-init` | exits after a few seconds |
+
+The two PO Token services add roughly 145 MiB steady-state on top of 0.14.3.
+If you would rather not pay that, delete `yt-potoken`, `pot-init` and
+`pot-refresh` and let Lavalink mount `./lavalink/application.yml` directly —
+nothing else depends on them, and no code changes are required.
 
 Plugin jars download into the container on first start and re-download if the
 container is re-created. Extra sources (Spotify, Deezer, …) are disabled by
@@ -132,7 +195,7 @@ README once you have credentials.
 ### Local development
 
 ```sh
-docker compose up lavalink -d   # also starts yt-cipher as a dependency
+docker compose up lavalink -d   # also starts yt-cipher, yt-potoken and pot-init
 cargo run
 ```
 
