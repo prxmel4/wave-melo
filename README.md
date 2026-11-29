@@ -49,22 +49,29 @@ lavalink-rs ──► Lavalink v4 node ──► Discord voice servers
 
 ## Zero-OAuth YouTube playback
 
-The `youtube-plugin` 1.18.2 clients `ANDROID_VR` and `TV` can demand a Google
-sign-in ("This video requires login"), while `WEB`/`WEBEMBEDDED` can fail with
-"No supported audio streams available" when YouTube rotates its player
-scripts and signature/n-parameter cipher.
+YouTube clients differ sharply in what they can do without an account. Measured
+on the deployment IP with 10 paced loads each, only `MWEB` reliably returned a
+playable stream (10/10); `WEB` and `TVHTML5_SIMPLY` resolved 1/10, while
+`WEBEMBEDDED` resolved none and `ANDROID_VR` demanded a sign-in ("This video
+requires login"). `MUSIC` is metadata/search only and reports no format support.
 
 wavemelo avoids account login entirely:
 
-1. `lavalink/application.yml` lists only non-OAuth playback clients
-   (`WEB`, `MWEB`, `WEBEMBEDDED`, `TVHTML5_SIMPLY`) plus `MUSIC` for search.
+1. `lavalink/application.yml` lists clients in the order that actually resolves
+   streams here — `MWEB`, `WEB`, `TVHTML5_SIMPLY` — with `MUSIC` retained for
+   search and playlists but pinned to `playback: false`. Clients that require a
+   credential or resolve nothing are not listed. See
+   [`docs/releases/v0.14.3.md`](docs/releases/v0.14.3.md) for the measurements
+   and the reasoning behind the order.
 2. A private `yt-cipher` service runs on the internal Docker network. Lavalink
    calls it through the documented `plugins.youtube.remoteCipher` config, so
    deciphering happens locally — no Google account, no public API.
 
 The older PoToken generator suggested in plugin docs
 (`iv-org/youtube-trusted-session-generator`) is **archived/deprecated** and has
-no maintained image; wavemelo does not depend on it.
+no maintained image; wavemelo does not depend on it. `poToken` itself is also
+not usable here: it applies only to `WEB`/`WEBEMBEDDED` and requires a
+manually generated credential, which is exactly what this setup avoids.
 
 ## Prerequisites
 
