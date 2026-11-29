@@ -129,6 +129,56 @@ docker compose up lavalink -d   # also starts yt-cipher as a dependency
 cargo run
 ```
 
+## Pre-built Binaries & GHCR Docker Image
+
+Pushing a `v*.*.*` tag runs the release workflow, which publishes platform
+archives on GitHub Releases and pushes a tagged image to GitHub Container
+Registry. The bot binary still needs a running Lavalink v4 node; the image
+contains only the bot.
+
+### Docker image
+
+```sh
+docker pull ghcr.io/prxmel4/wave-melo:latest
+
+# Or pin an exact version (tags: 0.15.0, 0.15, latest):
+docker pull ghcr.io/prxmel4/wave-melo:0.15.0
+```
+
+To deploy it with Compose, edit `docker-compose.yml` and replace the `bot`
+service's `build: .` with:
+
+```yaml
+    image: ghcr.io/prxmel4/wave-melo:latest
+```
+
+Then pull and start:
+
+```sh
+docker compose pull bot
+docker compose up -d
+```
+
+### Binaries
+
+Download the archive for your platform from the
+[latest release](https://github.com/prxmel4/wave-melo/releases/latest):
+
+| Platform | Asset |
+| --- | --- |
+| Linux x86_64 | `wavemelo-v0.15.0-linux-x86_64.tar.gz` |
+| Windows x86_64 | `wavemelo-v0.15.0-windows-x86_64.zip` |
+
+Each archive is paired with a `.sha256` checksum. Verify it before running:
+
+```sh
+# Linux
+sha256sum -c wavemelo-v0.15.0-linux-x86_64.tar.gz.sha256
+
+# Windows (PowerShell)
+Get-FileHash .\wavemelo-v0.15.0-windows-x86_64.zip -Algorithm SHA256
+```
+
 ## Commands
 
 | Command | Description |

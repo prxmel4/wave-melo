@@ -55,7 +55,10 @@ services:
       - wavemelo
 
   bot:
+    # Local build (default). To run the pre-built GHCR image published by the
+    # release workflow instead, comment out `build:` and uncomment `image:`.
     build: .
+    # image: ghcr.io/prxmel4/wave-melo:latest
     container_name: wavemelo-bot
     restart: unless-stopped
     depends_on:
