@@ -179,6 +179,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          # Restrict the download to the archives built by build-binaries.
+          # Without a filter this step downloads EVERY artifact in the run,
+          # including the buildx cache that `cache-to: type=gha` publishes from
+          # the publish-docker job. That cache is not a release asset, and a
+          # failed fetch of it aborts this job with
+          # "Artifact download failed after 5 retries" — which is exactly how
+          # the first v0.14.3 run died after both binaries had built fine.
+          pattern: wavemelo-*
 
       - name: List release assets
         shell: bash
