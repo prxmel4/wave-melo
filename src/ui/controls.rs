@@ -16,9 +16,10 @@ use crate::error::BotError;
 use crate::playback::ops::{
     require_player, require_same_voice, set_paused, set_volume, MAX_VOLUME, MIN_VOLUME,
 };
+use crate::queue::page_count;
 use crate::state::{BotData, GuildSession};
 use crate::ui::components::{
-    control_rows, parse_control_custom_id, parse_queue_custom_id, ControlOp,
+    control_rows, parse_control_custom_id, parse_queue_custom_id, queue_target_page, ControlOp,
 };
 use crate::ui::embeds;
 use crate::ui::now_playing;
@@ -124,13 +125,14 @@ async fn handle_queue_page(
     component: &ComponentInteraction,
     data: &BotData,
 ) -> Result<(), BotError> {
-    let (target_guild, page) = match parse_queue_custom_id(&component.data.custom_id) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            reject(ctx, component, error.user_message()).await;
-            return Ok(());
-        }
-    };
+    let (target_guild, action, rendered_page) =
+        match parse_queue_custom_id(&component.data.custom_id) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                reject(ctx, component, error.user_message()).await;
+                return Ok(());
+            }
+        };
     let Some(guild_id) = component.guild_id else {
         reject(
             ctx,
@@ -151,7 +153,11 @@ async fn handle_queue_page(
 
     let builder = match crate::commands::queue::collect_snapshot(data, guild_id).await {
         Ok(snapshot) => {
-            let requested = usize::try_from(page).unwrap_or(usize::MAX);
+            // Resolve navigation against the freshly collected page count so a
+            // queue that shrank since render never lands out of bounds.
+            let pages = page_count(snapshot.total) as u64;
+            let requested = queue_target_page(action, rendered_page, pages);
+            let requested = usize::try_from(requested).unwrap_or(usize::MAX);
             let (embed, rows) =
                 crate::commands::queue::render_page_for(&snapshot, requested, guild_id.get());
             EditInteractionResponse::new().embed(embed).components(rows)

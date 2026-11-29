@@ -7,6 +7,32 @@ in `Cargo.toml`.
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-11-29
+
+### Fixed
+
+- `/queue` pagination no longer fails with Discord `HTTP 400`
+  (`COMPONENT_CUSTOM_ID_DUPLICATED`, error code `50035`). Every navigation
+  button now carries its action slot in the `custom_id`
+  (`wavemelo:queue:<guild>:<first|prev|next|last>:<page>`), so buttons that
+  resolve to the same page — including all four buttons on a one-page queue —
+  are still unique. Discord rejects duplicate `custom_id`s even when the
+  buttons are disabled.
+- Component parsing accepts the new five-field ID shape and rejects the
+  previous `wavemelo:queue:<guild>:<page>` form, unknown action slots, and
+  non-canonical numbers.
+- Navigation now resolves from the button's action and the page that was on
+  screen against the freshly collected page count, so a queue that shrank
+  between render and click stays in bounds.
+
+### Added
+
+- Regression tests asserting that every rendered `/queue` pagination row has
+  strictly unique `custom_id`s for one-page, first-page, middle-page, and
+  last-page states, including the serialized IDs Discord actually receives.
+- `QueueAction`, `queue_target_page`, and the extended `queue_custom_id` /
+  `parse_queue_custom_id` helpers in `src/ui/components.rs`.
+
 ## [0.14.1] - 2026-11-29
 
 ### Fixed
