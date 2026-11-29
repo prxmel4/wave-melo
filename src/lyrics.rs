@@ -2,8 +2,10 @@
 //!
 //! The client is built once at startup with a shared connection pool and a
 //! short timeout so a sluggish upstream never blocks a slash-command reply.
-//! Parsing and chunking are pure functions so they stay fully deterministic
-//! and easy to test.
+//! YouTube-sourced titles and channel names are cleaned before lookup, and a
+//! search fallback covers uploads whose metadata never matches an exact
+//! LRCLIB record. Parsing and chunking are pure functions so they stay fully
+//! deterministic and easy to test.
 
 use std::time::Duration;
 
@@ -17,8 +19,62 @@ pub const USER_AGENT: &str = concat!("wavemelo/", env!("CARGO_PKG_VERSION"));
 /// Base URL for the LRCLIB get-by-name endpoint.
 pub const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
 
+/// Base URL for the LRCLIB fuzzy search endpoint.
+pub const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
+
 /// HTTP timeout applied to every lyrics request.
 pub const LYRICS_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Bracketed suffixes that YouTube uploaders append to video titles but that
+/// are never part of the canonical song title.
+const YOUTUBE_TITLE_NOISE_TAGS: &[&str] = &[
+    "official video",
+    "official music video",
+    "official audio",
+    "official lyric video",
+    "official lyrics video",
+    "official visualizer",
+    "official visualiser",
+    "official video hd",
+    "official hd video",
+    "official audio only",
+    "official audio stream",
+    "official hd",
+    "official",
+    "lyric video",
+    "lyrics video",
+    "lyric video hd",
+    "music video",
+    "video",
+    "audio",
+    "audio only",
+    "visualizer",
+    "visualiser",
+    "with lyrics",
+    "lyrics on screen",
+    "on screen lyrics",
+    "color coded lyrics",
+    "colour coded lyrics",
+    "lyrics",
+    "lyric",
+    "m v",
+    "mv",
+    "hd",
+    "hq",
+    "4k",
+    "8k",
+    "1080p",
+    "720p",
+    "explicit",
+    "clean",
+    "clean version",
+    "explicit version",
+    "stream",
+    "out now",
+    "eng sub",
+    "english subs",
+    "subtitles",
+];
 
 /// Maximum characters per embed description.
 ///
@@ -69,26 +125,23 @@ impl LyricsClient {
 
     /// Look up lyrics by track name and optional artist.
     ///
-    /// An empty artist is permitted and simply omitted from the query.
+    /// YouTube-sourced metadata is cleaned first. The exact `track_name` plus
+    /// cleaned `artist_name` query is attempted; if LRCLIB answers `404` the
+    /// search endpoint is tried with the cleaned title only, so titles in the
+    /// form `Artist - Title` still resolve. An empty artist is permitted.
     pub async fn fetch(
         &self,
         track: &str,
         artist: &str,
     ) -> Result<LyricsOutcome, crate::error::BotError> {
-        let trimmed_track = track.trim();
-        let trimmed_artist = artist.trim();
-        if trimmed_track.is_empty() {
-            return Err(crate::error::BotError::InvalidQuery(
-                "lyrics query must include a track name".to_owned(),
-            ));
-        }
+        let query = LyricsQuery::new(track, artist)?;
 
         let mut request = self
             .http
             .get(LRCLIB_GET_URL)
-            .query(&[("track_name", trimmed_track)]);
-        if !trimmed_artist.is_empty() {
-            request = request.query(&[("artist_name", trimmed_artist)]);
+            .query(&[("track_name", query.track.as_str())]);
+        if !query.artist.is_empty() {
+            request = request.query(&[("artist_name", query.artist.as_str())]);
         }
 
         let response = request
@@ -96,8 +149,7 @@ impl LyricsClient {
             .await
             .map_err(|error| crate::error::BotError::Lyrics(error_message(&error)))?;
 
-        let status = response.status();
-        match status {
+        match response.status() {
             StatusCode::OK => {
                 let body: Value = response
                     .json()
@@ -109,17 +161,243 @@ impl LyricsClient {
                         crate::error::BotError::Lyrics("invalid lyrics response".to_owned())
                     })
             }
-            StatusCode::NOT_FOUND => Ok(LyricsOutcome::NotFound),
+            StatusCode::NOT_FOUND => self.search_fallback(&query).await,
             StatusCode::TOO_MANY_REQUESTS => Ok(LyricsOutcome::RateLimited),
             _ => {
                 // Non-2xx that is not a known graceful case.
                 Err(crate::error::BotError::Lyrics(format!(
                     "lyrics service returned status {}",
-                    status.as_u16()
+                    response.status().as_u16()
                 )))
             }
         }
     }
+
+    /// Search LRCLIB using only the cleaned title.
+    ///
+    /// The first search hit with usable lyrics is returned. Hits are ordered
+    /// by LRCLIB's own relevance ranking, which matches `Artist - Title`
+    /// YouTube uploads against their canonical records.
+    async fn search_fallback(
+        &self,
+        query: &LyricsQuery,
+    ) -> Result<LyricsOutcome, crate::error::BotError> {
+        let response = self
+            .http
+            .get(LRCLIB_SEARCH_URL)
+            .query(&[("q", query.search.as_str())])
+            .send()
+            .await
+            .map_err(|error| crate::error::BotError::Lyrics(error_message(&error)))?;
+
+        match response.status() {
+            StatusCode::OK => {
+                let body: Value = response
+                    .json()
+                    .await
+                    .map_err(|error| crate::error::BotError::Lyrics(error_message(&error)))?;
+                Ok(select_search_result(&body)
+                    .map_or(LyricsOutcome::NotFound, LyricsOutcome::Found))
+            }
+            StatusCode::NOT_FOUND => Ok(LyricsOutcome::NotFound),
+            StatusCode::TOO_MANY_REQUESTS => Ok(LyricsOutcome::RateLimited),
+            status => Err(crate::error::BotError::Lyrics(format!(
+                "lyrics service returned status {}",
+                status.as_u16()
+            ))),
+        }
+    }
+}
+
+/// Cleaned parameters for one lyrics lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricsQuery {
+    /// Cleaned track name, used for the exact `get` request.
+    pub track: String,
+    /// Cleaned artist name; empty when no artist was supplied.
+    pub artist: String,
+    /// Cleaned title, used as the `q` parameter for the search fallback.
+    pub search: String,
+}
+
+impl LyricsQuery {
+    /// Validate and clean a raw track/artist pair.
+    ///
+    /// Fails with `InvalidQuery` when the track title is empty after cleaning,
+    /// which can happen for input consisting only of noise tags.
+    pub fn new(track: &str, artist: &str) -> Result<Self, crate::error::BotError> {
+        let cleaned = clean_youtube_metadata(track, artist);
+        if cleaned.track.is_empty() {
+            return Err(crate::error::BotError::InvalidQuery(
+                "lyrics query must include a track name".to_owned(),
+            ));
+        }
+        Ok(cleaned)
+    }
+}
+
+/// Strip YouTube-only noise from a track title and channel name.
+///
+/// Artist suffixes such as `VEVO` and ` - Topic` are removed, as are bracketed
+/// decorations like `(Visualizer)`, `(Official Video)`, or `[Lyrics]`. Input
+/// that contains none of these is returned unchanged apart from trimming and
+/// whitespace normalization, so ordinary titles keep working.
+pub fn clean_youtube_metadata(track: &str, artist: &str) -> LyricsQuery {
+    let mut cleaned_artist = clean_youtube_artist(artist);
+    let mut cleaned_track = clean_youtube_title(track);
+
+    // YouTube titles frequently repeat the channel: "Artist - Title".
+    // When that happens, take the part after the dash as the title.
+    if let Some((prefix, rest)) = cleaned_track.split_once(" - ") {
+        let prefix = normalize_whitespace(prefix);
+        if !prefix.is_empty() && !rest.trim().is_empty() {
+            let prefix_matches_artist =
+                !cleaned_artist.is_empty() && same_name(&prefix, &cleaned_artist);
+            // The channel name is often a squashed form such as
+            // "SteveLacyVEVO", so match on normalized characters and prefer
+            // the spaced form from the title when they agree.
+            if prefix_matches_artist {
+                cleaned_track = normalize_whitespace(rest);
+                cleaned_artist = prefix;
+            }
+        }
+    }
+
+    LyricsQuery {
+        search: cleaned_track.clone(),
+        track: cleaned_track,
+        artist: cleaned_artist,
+    }
+}
+
+/// Compare two names ignoring case, spacing, and punctuation.
+fn same_name(left: &str, right: &str) -> bool {
+    let normalize = |text: &str| -> String {
+        text.chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    normalize(left) == normalize(right)
+}
+
+/// Remove bracketed upload decorations from a video title.
+pub fn clean_youtube_title(title: &str) -> String {
+    let mut text = title.to_owned();
+
+    // Repeatedly drop trailing bracketed groups that are pure noise, so
+    // "Title (Official Video) [Lyrics]" collapses fully.
+    while let Some((head, group)) = split_trailing_bracket(&text) {
+        if !is_noise_group(group) {
+            break;
+        }
+        text = head.to_owned();
+    }
+
+    normalize_whitespace(&text)
+}
+
+/// Strip VEVO and ` - Topic` suffixes from a YouTube channel name.
+pub fn clean_youtube_artist(artist: &str) -> String {
+    let trimmed = artist.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut name = trimmed;
+
+    // Auto-generated topic channels are named "Artist - Topic".
+    if let Some(stripped) = strip_suffix_ignore_case(name, " - Topic") {
+        if !stripped.trim().is_empty() {
+            name = stripped;
+        }
+    }
+
+    let name = strip_suffix_ignore_case(name, "VEVO").unwrap_or(name);
+
+    // Only strip VEVO when it leaves a real name, so a channel literally named
+    // "VEVO" survives.
+    let candidate = normalize_whitespace(name);
+    if candidate.is_empty() {
+        normalize_whitespace(trimmed)
+    } else {
+        candidate
+    }
+}
+
+/// Return `Some(prefix)` when `text` ends with `suffix`, ignoring ASCII case.
+fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = text.len().checked_sub(suffix.len())?;
+    if !text.is_char_boundary(start) {
+        return None;
+    }
+    if text[start..].eq_ignore_ascii_case(suffix) {
+        Some(&text[..start])
+    } else {
+        None
+    }
+}
+
+/// Split `"Title (Tag)"` into `("Title", "Tag")`.
+///
+/// Returns `None` unless the text ends with a closing bracket that has a
+/// matching opening bracket.
+fn split_trailing_bracket(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_end();
+    let mut chars = trimmed.char_indices().rev();
+    let (close_index, closer) = chars.next()?;
+    let opener = match closer {
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        _ => return None,
+    };
+
+    let mut depth = 0_u32;
+    for (index, ch) in trimmed.char_indices().rev() {
+        if ch == closer {
+            depth += 1;
+        } else if ch == opener {
+            depth -= 1;
+            if depth == 0 {
+                let head = trimmed[..index].trim_end();
+                let group = trimmed[index + opener.len_utf8()..close_index].trim();
+                return Some((head, group));
+            }
+        }
+    }
+    None
+}
+
+/// Decide whether the contents of a bracketed group are upload noise.
+fn is_noise_group(group: &str) -> bool {
+    let normalized = group
+        .to_ascii_lowercase()
+        .replace(['-', '_', '/'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    YOUTUBE_TITLE_NOISE_TAGS
+        .iter()
+        .any(|noise| *noise == normalized)
+}
+
+/// Collapse runs of whitespace into single spaces and trim the ends.
+pub fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pick the best usable record from an LRCLIB search response.
+///
+/// LRCLIB orders results by its own relevance ranking, so the first entry with
+/// displayable content wins. Entries that parse but carry neither lyrics nor an
+/// instrumental flag are skipped rather than shown as an empty embed.
+pub fn select_search_result(value: &Value) -> Option<LyricsRecord> {
+    value.as_array()?.iter().find_map(|entry| {
+        parse_record(entry)
+            .filter(|record| record.instrumental || !record.plain_lyrics.trim().is_empty())
+    })
 }
 
 /// Build a stable user-facing error string from a reqwest failure.
@@ -442,6 +720,126 @@ mod tests {
             parse_query(" - orphan"),
             ("- orphan".to_owned(), String::new())
         );
+    }
+
+    #[test]
+    fn clean_youtube_metadata_handles_steve_lacy_visualizer() {
+        // Regression: live Discord test returned "SteveLacyVEVO" plus
+        // "Steve Lacy - oh yeah? (Visualizer)", which 404'd on LRCLIB.
+        let query = clean_youtube_metadata("Steve Lacy - oh yeah? (Visualizer)", "SteveLacyVEVO");
+        assert_eq!(query.track, "oh yeah?");
+        assert_eq!(query.artist, "Steve Lacy");
+        assert_eq!(query.search, "oh yeah?");
+    }
+
+    #[test]
+    fn clean_youtube_metadata_strips_topic_channels() {
+        let query = clean_youtube_metadata("oh yeah?", "Steve Lacy - Topic");
+        assert_eq!(query.track, "oh yeah?");
+        assert_eq!(query.artist, "Steve Lacy");
+    }
+
+    #[test]
+    fn clean_youtube_title_removes_common_decorations() {
+        let cases = [
+            ("Song (Official Video)", "Song"),
+            ("Song (Official Audio)", "Song"),
+            ("Song [Lyrics]", "Song"),
+            ("Song (Lyric Video)", "Song"),
+            ("Song (Visualizer)", "Song"),
+            ("Song (Official Music Video) [HD]", "Song"),
+            ("Song [Official Video] (4K)", "Song"),
+            ("Song {Official Audio}", "Song"),
+            ("Song (Lyrics on Screen)", "Song"),
+            ("Song (OFFICIAL VIDEO)", "Song"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(clean_youtube_title(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn clean_youtube_title_keeps_meaningful_parentheses() {
+        assert_eq!(clean_youtube_title("Song (Live)"), "Song (Live)");
+        assert_eq!(
+            clean_youtube_title("Song (feat. Someone)"),
+            "Song (feat. Someone)"
+        );
+        assert_eq!(
+            clean_youtube_title("(I Can't Get No) Satisfaction"),
+            "(I Can't Get No) Satisfaction"
+        );
+    }
+
+    #[test]
+    fn clean_youtube_metadata_keeps_hyphenated_titles_without_artist_match() {
+        // A dash inside a real title must not be treated as an artist prefix.
+        let query = clean_youtube_metadata("Love - hate relationship", "SomeBand");
+        assert_eq!(query.track, "Love - hate relationship");
+        assert_eq!(query.artist, "SomeBand");
+    }
+
+    #[test]
+    fn clean_youtube_artist_removes_vevo_and_topic_only() {
+        // The channel suffix is stripped even without spaces; the spaced form
+        // is recovered from an "Artist - Title" title by
+        // `clean_youtube_metadata`.
+        assert_eq!(clean_youtube_artist("SteveLacyVEVO"), "SteveLacy");
+        assert_eq!(clean_youtube_artist("Steve Lacy VEVO"), "Steve Lacy");
+        assert_eq!(clean_youtube_artist("Steve Lacy - Topic"), "Steve Lacy");
+        assert_eq!(clean_youtube_artist("  Queen  "), "Queen");
+        assert_eq!(clean_youtube_artist(""), "");
+        // A channel literally named VEVO must survive.
+        assert_eq!(clean_youtube_artist("VEVO"), "VEVO");
+    }
+
+    #[test]
+    fn clean_youtube_metadata_leaves_ordinary_queries_untouched() {
+        let query = clean_youtube_metadata("Bohemian Rhapsody", "Queen");
+        assert_eq!(query.track, "Bohemian Rhapsody");
+        assert_eq!(query.artist, "Queen");
+        assert_eq!(query.search, "Bohemian Rhapsody");
+    }
+
+    #[test]
+    fn clean_youtube_metadata_normalizes_whitespace_and_unicode() {
+        let query = clean_youtube_metadata("  夜に駆ける   (Official Video)  ", "  YOASOBI  ");
+        assert_eq!(query.track, "夜に駆ける");
+        assert_eq!(query.artist, "YOASOBI");
+    }
+
+    #[test]
+    fn clean_youtube_metadata_rejects_noise_only_titles() {
+        assert!(LyricsQuery::new("(Official Video)", "").is_err());
+        assert!(LyricsQuery::new("   ", "").is_err());
+    }
+
+    #[test]
+    fn select_search_result_skips_empty_entries_and_returns_first_hit() {
+        let body = json!([
+            { "trackName": "Empty", "artistName": "A", "plainLyrics": "" },
+            { "trackName": "Video Upload", "artistName": "Steve Lacy",
+              "plainLyrics": "Come on, come on, come on" },
+            { "trackName": "Later", "artistName": "B", "plainLyrics": "other" }
+        ]);
+        let record = select_search_result(&body).unwrap();
+        assert_eq!(record.track_name, "Video Upload");
+    }
+
+    #[test]
+    fn select_search_result_handles_empty_and_malformed_bodies() {
+        assert!(select_search_result(&json!([])).is_none());
+        assert!(select_search_result(&json!({})).is_none());
+        assert!(select_search_result(&json!("not an array")).is_none());
+    }
+
+    #[test]
+    fn select_search_result_accepts_instrumental_records() {
+        let body = json!([
+            { "trackName": "Interlude", "artistName": "A", "instrumental": true, "plainLyrics": "" }
+        ]);
+        let record = select_search_result(&body).unwrap();
+        assert!(record.instrumental);
     }
 
     #[test]
