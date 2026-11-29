@@ -18,6 +18,8 @@ YouTube playback works **without a Google OAuth login**: a self-hosted
 - Per-guild operation locks to serialize playback transitions
 - Smart 180-second auto-leave when alone or idle, with a `/247` override
 - `/autoplay` related-track engine with YouTube Mix resolution and history dedup
+- `/lyrics` lookups via the keyless LRCLIB service, with multi-embed chunking
+- `/help` command overview grouped by category
 - JSON structured logs through `RUST_LOG`
 - Graceful shutdown on SIGINT/SIGTERM
 - Docker Compose deployment with a health-checked Lavalink node
@@ -151,8 +153,10 @@ cargo run
 | `/queueclear` | Remove all queued tracks |
 | `/shuffleq` | Randomize upcoming tracks (loop mode must be off) |
 | `/history` | Show recently played tracks for this guild |
+| `/lyrics [query]` | Show lyrics for the current track or `Artist - Title` |
 | `/join` | Join your current voice channel |
 | `/leave` | Leave voice and clear the queue |
+| `/help` | List every command grouped by category |
 
 All bot-controlled replies and embeds are in English. Track titles, artist
 names, lyrics, and user-supplied queries keep their original language.
@@ -191,6 +195,23 @@ the seed video and recently played songs are never replayed. Resolution runs
 in a cancellable background task: `/play`, `/skip`, `/stop`, `/leave`, or a
 forced disconnect aborts it immediately. After three consecutive failures
 autoplay pauses itself until re-enabled with `/autoplay`.
+
+## Lyrics
+
+`/lyrics` fetches lyrics from [LRCLIB](https://lrclib.net), a keyless public
+service — no credentials or API keys are required.
+
+- With no argument, the command uses the currently playing track's title and
+  artist; otherwise pass a query, and `Artist - Title` is split automatically.
+- Plain lyrics are preferred; synced lyrics are used as a fallback with
+  `[MM:SS.xx]` timestamps stripped, so the original language is preserved.
+- Long lyrics are split into up to ten embeds, each inside Discord's
+  description limit, with the source attributed in the footer.
+- Requests use an 8-second timeout and a shared connection pool; `404` shows a
+  friendly "not found" reply and `429` asks the user to retry shortly.
+
+`/help` lists every command grouped by category, generated from the live poise
+registry so it never drifts from the registered slash commands.
 
 ## Development
 

@@ -6,6 +6,7 @@ pub mod config;
 pub mod error;
 pub mod lifecycle;
 pub mod logging;
+pub mod lyrics;
 pub mod playback;
 pub mod queue;
 pub mod state;

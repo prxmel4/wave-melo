@@ -7,6 +7,29 @@ in `Cargo.toml`.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-29
+
+### Added
+
+- `/lyrics [query]` slash command fetches lyrics from the keyless LRCLIB
+  service, defaulting to the currently playing track or accepting a
+  `Artist - Title` query.
+- `src/lyrics.rs`: a reusable `LyricsClient` (shared connection pool, 8-second
+  timeout, identifying `User-Agent`) plus pure helpers for response parsing,
+  synced-timestamp stripping, chunking, and query splitting.
+- `/help` slash command lists every command grouped by category, generated
+  from the live poise command registry.
+
+### Changed
+
+- `BotData` carries a `LyricsClient` built once at startup.
+- Long lyrics are rendered across up to ten embeds within Discord's
+  description limit; `404` shows a friendly not-found reply and `429` asks the
+  user to retry shortly.
+- Synced lyrics are used as a plain-text fallback with `[MM:SS.xx]` prefixes
+  removed, preserving the original language and non-timestamp labels.
+- The `BotError` type gains a `Lyrics` variant with a safe user-facing message.
+
 ## [0.13.0] - 2026-11-28
 
 ### Added

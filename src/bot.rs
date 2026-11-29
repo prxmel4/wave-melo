@@ -137,9 +137,13 @@ pub async fn build_client(config: &AppConfig) -> Result<serenity::Client, BotErr
     let guild_states = Arc::new(GuildStateRegistry::default());
     let lavalink = build_lavalink_client(config, user_id, guild_states.clone()).await?;
 
+    let lyrics =
+        crate::lyrics::LyricsClient::new().map_err(|error| BotError::Lyrics(error.to_string()))?;
+
     let data = BotData {
         config: Arc::new(config.clone()),
         lavalink,
+        lyrics,
         guild_ops: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         guild_states,
     };

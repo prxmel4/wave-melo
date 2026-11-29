@@ -358,6 +358,8 @@ impl std::fmt::Debug for GuildStateRegistry {
 pub struct BotData {
     pub config: Arc<AppConfig>,
     pub lavalink: LavalinkClient,
+    /// Reusable HTTP client for lyrics lookups.
+    pub lyrics: crate::lyrics::LyricsClient,
     /// Per-guild operation locks used to serialize playback transitions.
     pub guild_ops: Arc<Mutex<HashMap<GuildId, Arc<Mutex<()>>>>>,
     /// Per-guild application state, also available to Lavalink event handlers.

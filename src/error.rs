@@ -37,6 +37,8 @@ pub enum BotError {
     QueueEmpty,
     #[error("Lavalink error: {0}")]
     Lavalink(String),
+    #[error("lyrics error: {0}")]
+    Lyrics(String),
     #[error("{0}")]
     Message(String),
 }
@@ -75,6 +77,7 @@ impl BotError {
             Self::NotInVoice => "You must join a voice channel before using this command.",
             Self::QueueEmpty => "The queue is empty.",
             Self::Lavalink(_) => "Could not load track data. Please try again later.",
+            Self::Lyrics(_) => "Could not fetch lyrics. Please try again later.",
             Self::Message(_) => "Something went wrong. Please try again later.",
         }
     }
@@ -130,6 +133,10 @@ mod tests {
             (
                 BotError::Logging("subscriber".to_owned()),
                 "The bot is misconfigured. Please contact the server administrator.",
+            ),
+            (
+                BotError::Lyrics("timeout".to_owned()),
+                "Could not fetch lyrics. Please try again later.",
             ),
         ];
 

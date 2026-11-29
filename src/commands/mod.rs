@@ -1,6 +1,8 @@
 pub mod autoplay;
 pub mod filter;
+pub mod help;
 pub mod history;
+pub mod lyrics;
 pub mod mode247;
 pub mod ping;
 pub mod play;
@@ -32,6 +34,8 @@ pub fn commands() -> Vec<poise::Command<crate::state::BotData, crate::error::Bot
         filter::filter(),
         autoplay::autoplay(),
         mode247::mode_247(),
+        lyrics::lyrics(),
+        help::help(),
         voice::join(),
         voice::leave(),
     ]
