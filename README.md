@@ -159,6 +159,11 @@ docker compose pull bot
 docker compose up -d
 ```
 
+> **First publish:** GitHub creates the GHCR package as private. To allow
+> anonymous `docker pull`, set the package visibility to public in its package
+> settings. Otherwise authenticate first (`docker login ghcr.io`) with a token
+> that has `read:packages`.
+
 ### Binaries
 
 Download the archive for your platform from the
