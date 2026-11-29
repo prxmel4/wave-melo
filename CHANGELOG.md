@@ -7,6 +7,67 @@ in `Cargo.toml`.
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-11-29
+
+### Fixed
+
+- Track transitions that stalled for 4–5 seconds no longer occur on the common
+  path. The delay was never in the Rust queue: a clean Lavalink
+  `TrackEnd` → `TrackStart` pair measured 0–7 ms in production. Every multi-second
+  gap followed a `track_exception` whose message was
+  `All clients failed to load the item`, after which the YouTube plugin walked
+  the rest of the client list before giving up. Client selection is now ordered
+  so the first entry is the client that actually resolves streams here.
+- Track-repeat mode no longer risks falling through to the next real queue
+  entry when a `TrackEnd` arrives late. Replenishment is now derived from the
+  queue Lavalink has already advanced — the handler tops the front back up to a
+  fixed number of buffered copies — instead of reacting to a marker on the
+  ended track. That makes a duplicate or reordered `TrackEnd` a no-op rather
+  than an extra queued copy.
+- `track_exception` and `track_stuck` log lines now carry the track identifier,
+  title and exception cause. Previously a decode failure and a dead track were
+  indistinguishable in the logs, because both appeared only as a free-form
+  message.
+
+### Changed
+
+- YouTube client list is now `MWEB, WEB, TVHTML5_SIMPLY, MUSIC`, measured on the
+  production IP with 10 paced loads per client:
+
+  | Client | Resolved | Note |
+  | --- | --- | --- |
+  | `MWEB` | 10/10 | only `itag=18` (muxed MP4) |
+  | `WEB` | 1/10 | SABR-only formats for the rest |
+  | `TVHTML5_SIMPLY` | 1/10 | |
+  | `WEBEMBEDDED` | 0/10 | "This video is unavailable" |
+  | `ANDROID_VR` | 1/10 | "This video requires login" |
+  | `MUSIC` | 0/10 | no format support (metadata/search only) |
+
+  `WEBEMBEDDED` and `ANDROID_VR` are removed: neither could serve a track
+  without a credential, so they only added failing branches. `MUSIC` is kept
+  for search and playlist metadata but pinned to `playback: false` via
+  `clientOptions`, so it is no longer consulted for playback. `MWEB` leads
+  because it is the only client that reliably returns a playable stream.
+- Lavalink buffer tuning: `bufferDurationMs` 400 → 600 and
+  `trackStuckThresholdMs` 10000 → 15000. `frameBufferDurationMs` (5000) and
+  `opusEncodingQuality` (10) are unchanged, because measurement showed the
+  observed jitter fits inside a 600 ms ring buffer and raising the others
+  further only delays discovering a broken stream.
+- The youtube plugin logger is set to `DEBUG` so each track records which client
+  served it. Measured cost is about three extra log lines per track; it is the
+  only way to attribute a playback failure to a specific client.
+- Removed `GuildState::manual_transition`, `last_loop_start`,
+  `mark_manual()` and `take_manual()`. The flag was written by
+  `/loop` but never read by any event handler, so it could not affect
+  behaviour; keeping it implied a coordination mechanism that did not exist.
+
+### Added
+
+- `TRACK_LOOP_BUFFER`, `leading_loop_copies` and `track_loop_deficit` in
+  `src/audio/looping.rs`, with tests asserting that leading copies are counted
+  correctly, that a deficit refills but never over-fills, and that repeated
+  replenishment converges instead of growing the queue.
+
 ## [0.14.2] - 2026-11-29
 
 ### Fixed
